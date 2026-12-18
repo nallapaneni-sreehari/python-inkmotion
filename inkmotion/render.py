@@ -9,7 +9,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -17,7 +17,11 @@ import cv2
 import numpy as np
 
 from .config import VideoConfig
+from .finishing import decorate, signature_paths
+from .lesson_video import LessonGuide
+from .tutorials import Lesson
 from .hand import HandRig
+from .handphoto import HAND_GRIPS
 from .strokes import StrokeSet
 
 LEAD_IN = 0.6        # seconds of blank paper before the tool starts
@@ -72,9 +76,9 @@ def build_timeline(ss: StrokeSet, vcfg: VideoConfig) -> tuple[list[Segment], dic
                             None if s.color is None else np.array(s.color, np.float32),
                             s.brush or default_brush))
 
-    draw_time = max(0.5, vcfg.duration - vcfg.hold - LEAD_IN)
+    draw_time = max(min(0.5, vcfg.duration * 0.10), vcfg.duration - vcfg.hold - LEAD_IN)
     n = len(segs)
-    rest = np.array([W * 0.92, H * 1.05])  # tool enters from bottom right
+    rest = np.array([W * 1.05, segs[0].pts[0, 1] if segs else 0.0])
     pos = rest
     ink = travel = 0.0
     ndots = 0
@@ -106,9 +110,82 @@ def build_timeline(ss: StrokeSet, vcfg: VideoConfig) -> tuple[list[Segment], dic
         sg.t_end = t
         t += 0 if sg.dot else pause
 
+    if segs and vcfg.show_pen and vcfg.hand and (vcfg.hand_photo or vcfg.natural_hand):
+        segs[0].t_move = max(0.0, min(LEAD_IN, segs[0].t_start - 0.48))
+        _pace_hand(segs, min(W, H), vcfg.fps)
+
+    if segs and ss.medium in ("oil", "paint"):
+        _pace_painting(segs, ss, vcfg.duration)
+
     info = {"size": [W, H], "strokes": n, "ink_px": round(ink), "speed_px_s": round(speed),
             "draw_end": round(t, 2), "scale": scale, "offset": [ox, oy]}
     return segs, info
+
+
+def _pace_painting(segs: list[Segment], ss: StrokeSet, duration: float) -> None:
+    """Pace the subject independently of a later background pass."""
+    start, end = segs[0].t_start, segs[-1].t_end
+    reveal = duration * 0.50
+    if not start < reveal < end or len(segs) < 3:
+        return
+    # With a substantial background, finish the entire subject at halfway.
+    # Keep a short background touch-up proportional to the work it needs.
+    if 0 < ss.subject_count < len(segs):
+        split = segs[ss.subject_count - 1].t_end
+        if start < split < end:
+            target = max(reveal, end - 2 * (end - split))
+            _retime(segs, split, target)
+            return
+    # Each region now contains all brush sizes. Use physical progress down
+    # the image instead of the order of the old full-canvas brush passes.
+    y = np.array([s.points[:, 1].mean() for s in ss.strokes])
+    if np.ptp(y) < 1:
+        return
+    target = y.min() + 0.58 * np.ptp(y)
+    # Pick a nearby stroke ending on the right to leave the centre visible.
+    crossing = int(np.count_nonzero(y < target))
+    radius = max(1, len(segs) // 50)
+    candidates = range(max(0, crossing - radius), min(len(segs) - 1, crossing + radius))
+    landmark = max(candidates, key=lambda i: segs[i].pts[-1, 0])
+    feature_end = segs[landmark].t_end
+    if not start < feature_end < end:
+        return
+    _retime(segs, feature_end, reveal)
+
+
+def _retime(segs: list[Segment], feature_end: float, reveal: float) -> None:
+    start, end = segs[0].t_start, segs[-1].t_end
+    times = np.array([(s.t_move, s.t_start, s.t_end) for s in segs])
+    entry = segs[0].t_move
+    adjusted = np.interp(times, [start, feature_end, end], [start, reveal, end])
+    for seg, (move, touch, lift) in zip(segs, adjusted):
+        seg.t_move, seg.t_start, seg.t_end = move, touch, lift
+    segs[0].t_move = entry
+
+
+def _pace_hand(segs: list[Segment], short_side: int, fps: int) -> None:
+    """Give large wrist movements more time by compressing small local marks."""
+    start, end = segs[0].t_start, segs[-1].t_end
+    if end <= start or len(segs) < (end - start) * fps:
+        return
+    # Alternate drawing and travel intervals. Spend the extra time in
+    # motion, keeping the original start and finish times.
+    points = np.array([[s.pts[0], s.pts[-1]] for s in segs]).reshape(-1, 2)
+    times = np.array([[s.t_start, s.t_end] for s in segs]).ravel()
+    intervals = np.diff(times)
+    distances = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    extra = np.maximum(0, distances / short_side - 0.055) / 2.5
+    weights = intervals + extra
+    scale = (end - start) / weights.sum()
+    adjusted = start + scale * np.cumsum(weights)
+    adjusted[-1] = end
+    for i, sg in enumerate(segs):
+        if i:
+            pause = sg.t_move - times[2 * i - 1]
+            sg.t_start = adjusted[2 * i - 1]
+            prev = segs[i-1].t_end
+            sg.t_move = min(sg.t_start, prev + pause * scale)
+        sg.t_end = adjusted[2 * i]
 
 
 def _point_at(sg: Segment, a: float) -> np.ndarray:
@@ -201,6 +278,8 @@ class Surface:
     def __init__(self, paper: np.ndarray, color, medium: str):
         H, W = paper.shape[:2]
         self.medium = medium
+        self.silhouette = None
+        self.subject_count = 0
         self.darken = medium in DARKEN_MEDIA
         self.canvas = paper.astype(np.float32)
         self.color = np.array(color, np.float32)
@@ -309,12 +388,21 @@ class Surface:
         elif sg.brush == "oil":
             br = self._bristle(ang)[y0:y1, x0:x1].astype(np.float32) / 255
             a = a * (0.55 + 0.45 * br)
+        if self.silhouette is not None:
+            # Wide brush footprints can cross the contour even after the
+            # centreline was split. Never paint over a completed subject.
+            region = self.silhouette[y0:y1, x0:x1]
+            a *= region if key < self.subject_count else ~region
         color = self.color if sg.color is None else sg.color
         b = base[y0 - by:y1 - by, x0 - bx:x1 - bx]
         a = np.ascontiguousarray(a, np.float32)
         col = np.empty_like(b)
         col[:] = color
         new = cv2.blendLinear(b, col, 1 - a, a)          # b*(1-a) + colour*a, in one C call
+        if self.silhouette is not None:
+            # blendLinear normalizes by a sum plus epsilon, even at zero
+            # coverage. Preserve the other pass exactly across repeated dabs.
+            np.copyto(new, b, where=(a == 0)[..., None])
         if self.darken:
             new = cv2.min(b, new)
         self.canvas[y0:y1, x0:x1] = new
@@ -342,15 +430,23 @@ def make_surface(ss: StrokeSet, vcfg: VideoConfig) -> Surface:
     color = np.array(_hex_bgr(vcfg.ink_color), np.float32)
     default_ink = vcfg.ink_color.lower() == "#111111"
     if ss.medium == "oil":
-        return Surface(make_paper(W, H, False, (214, 226, 232)), color, "oil")       # primed linen
-    if ss.medium == "ballpoint":
+        paper = make_paper(W, H, False, (214, 226, 232))
+    elif ss.medium == "ballpoint":
         if default_ink:
             color = np.array([150, 45, 30], np.float32)                               # blue ballpoint ink
         return Surface(make_lined_paper(W, H, vcfg.paper_texture), color, "ballpoint")
-    paper = make_paper(W, H, vcfg.paper_texture)
+    else:
+        paper = make_paper(W, H, vcfg.paper_texture)
     if ss.medium == "pencil":
         color = color * 0.6 + np.array([72, 70, 68], np.float32) * 0.4               # graphite grey
-    return Surface(paper, color, ss.medium)
+    surface = Surface(paper, color, ss.medium)
+    if ss.silhouette is not None and ss.subject_count:
+        scale = min(W / ss.width, H / ss.height) * (1 - 2 * vcfg.margin)
+        transform = np.array([[scale, 0, (W - ss.width * scale) / 2],
+                              [0, scale, (H - ss.height * scale) / 2]])
+        surface.silhouette = cv2.warpAffine(ss.silhouette, transform, (W, H)) >= 128
+        surface.subject_count = ss.subject_count
+    return surface
 
 
 # ---------------------------------------------------------------- tools
@@ -422,6 +518,25 @@ def _tool_for(sg: Segment) -> str:
     return "brush" if sg.brush in ("oil", "flat") else "pencil" if sg.brush in ("pencil", "soft") else "pen"
 
 
+def _signing_segments(paths, start, seconds, medium):
+    """Reserve the first part for moving from the last mark to the signature."""
+    brush = DEFAULT_BRUSH[medium]
+    segs = []
+    for p in paths:
+        cum = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
+        segs.append(Segment(p, cum, np.ones(len(p)), 1, False, np.array([39, 37, 36]), brush))
+    if not segs:
+        return []
+    gaps = [0.0] + [np.linalg.norm(a.pts[-1] - b.pts[0]) / 3 for a, b in zip(segs, segs[1:])]
+    unit = 0.77 * seconds / (sum(gaps) + sum(s.cum[-1] for s in segs))
+    t = start
+    for i, (seg, gap) in enumerate(zip(segs, gaps)):
+        seg.t_move = t
+        seg.t_start = t + (seconds * 0.23 if i == 0 else gap * unit)
+        t = seg.t_end = seg.t_start + seg.cum[-1] * unit
+    return segs
+
+
 # ---------------------------------------------------------------- render
 def render_video(
     ss: StrokeSet,
@@ -431,16 +546,49 @@ def render_video(
     audio_path: str | Path | None = None,
     progress: Callable[[float], None] | None = None,
     cancel: threading.Event | None = None,
+    lesson: Lesson | None = None,
 ) -> dict:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg was not found on PATH")
-    segs, info = build_timeline(ss, vcfg)
-    W, H = info["size"]
+    if lesson:
+        if not 180 <= vcfg.duration <= 360:
+            raise ValueError("Tutorial length must be 180 to 360 seconds")
+        ss = lesson.drawing
+        vcfg = replace(vcfg, show_original_at_end=False, margin=0.06)
+    W, H = vcfg.size()
     fps = vcfg.fps
+    paths = signature_paths(vcfg.signature, W, H, vcfg.margin) if ss.strokes else []
+    signing = min(2.7, vcfg.duration * 0.18) if paths else 0.0
+    # Use part of the existing runtime, leaving the requested final hold intact
+    # when the clip is long enough. Keep time for the hand to clear the frame.
+    cfg = replace(vcfg, hold=max(vcfg.hold, min(0.75, vcfg.duration * 0.12)) + signing) if paths else vcfg
+    segs, info = build_timeline(ss, cfg)
+    art_count = len(segs)
+    art_end = segs[-1].t_end if segs else LEAD_IN
+    guide = None
+    if lesson:
+        finish = vcfg.duration - max(3, vcfg.hold) - signing
+        guide = LessonGuide(lesson, segs, finish, W, H)
+        art_end = finish
+        info["draw_end"] = round(float(segs[-1].t_end), 3)
+        info["steps"] = [round(float(t), 3) for t in guide.starts]
+    if paths:
+        segs.extend(_signing_segments(paths, art_end, signing, ss.medium))
+        # Antialiased ink on a separate layer survives the optional photo fade.
+        origin = np.floor(np.vstack(paths).min(0)).astype(int) - 4
+        ink = np.zeros((H - origin[1], W - origin[0]), np.uint8)
+        thickness = max(1, round(min(W, H) / 480))
+        info["signature_end"] = round(segs[-1].t_end, 3)
     total = int(round(vcfg.duration * fps))
+    # Show the goal at full size before the first demonstration.
+    goal = render_still(ss, vcfg) if guide else None
     surface = make_surface(ss, vcfg)
     canvas = surface.display
+    if vcfg.supplies:
+        decorate(canvas, ss.medium, info["offset"])
+        if goal is not None:
+            decorate(goal, ss.medium, info["offset"])
     orig_fit = None
     if original is not None and vcfg.show_original_at_end:
         s, (ox, oy) = info["scale"], info["offset"]
@@ -457,8 +605,11 @@ def render_video(
     cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
     if audio_path:
+        # Bound silence explicitly. With a slow raw-video pipe an unlimited
+        # apad can run far ahead of the video before -shortest sees EOF.
+        duration = f"{total / fps:.9f}"
         cmd += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k",
-                "-af", "apad", "-shortest"]
+                "-af", f"apad=whole_dur={duration},atrim=duration={duration}", "-t", duration]
     cmd += ["-c:v", "libx264", "-preset", "veryfast" if vcfg.preview else "medium",
             "-crf", "26" if vcfg.preview else "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -466,10 +617,12 @@ def render_video(
     drawn = [0.0] * len(segs)
     started = [False] * len(segs)
     k = 0                                   # first stroke not yet finished
-    rest = np.array([W * 0.92, H * 1.05])
+    rest = np.array([W * 1.05, segs[0].pts[0, 1] if segs else 0.0])
     exit_pt = np.array([W * 1.05, H * 1.15])
     draw_end = segs[-1].t_end if segs else LEAD_IN
+    pen_out = min(PEN_OUT, max(1 / fps, (total - 2) / fps - draw_end))
     rigs: dict[str, HandRig] = {}           # one hand per tool (pen, pencil, brush)
+    last_rig = None
     try:
         for f in range(total):
             if cancel is not None and cancel.is_set():
@@ -480,6 +633,17 @@ def render_video(
             j = k
             while j < len(segs) and segs[j].t_start <= t:
                 sg = segs[j]
+                if j >= art_count:
+                    arc = _arc_at(sg, t)
+                    if arc > drawn[j]:
+                        middle = sg.pts[(sg.cum > drawn[j]) & (sg.cum < arc)]
+                        line = np.vstack([_point_at(sg, drawn[j]), middle, _point_at(sg, arc)])
+                        cv2.polylines(ink, [_poly(line - origin)], False, 255, thickness, cv2.LINE_AA, 4)
+                        drawn[j] = arc
+                    if t >= sg.t_end and j == k:
+                        k += 1
+                    j += 1
+                    continue
                 if not started[j]:
                     surface.begin(j, sg)
                     started[j] = True
@@ -497,13 +661,24 @@ def render_video(
                         k += 1
                 j += 1
 
-            frame = canvas.copy()
-            if orig_fit is not None and t > draw_end + 0.3:
-                alpha = min(1.0, (t - draw_end - 0.3) / 1.2)
+            if goal is not None and t < guide.starts[0]:
+                alpha = min(1.0, (guide.starts[0] - t) / 0.6)
+                frame = cv2.addWeighted(goal, alpha, canvas, 1-alpha, 0)
+            else:
+                goal = None
+                frame = canvas.copy()
+            if orig_fit is not None and t > art_end + 0.3:
+                alpha = min(1.0, (t - art_end - 0.3) / 1.2)
                 cv2.addWeighted(orig_fit, alpha, canvas, 1 - alpha, 0, frame)
 
-            if vcfg.show_pen:
-                tip, lifted, idx = _pen_position(segs, k, t, rest, exit_pt, draw_end)
+            if paths and t >= art_end:
+                region = frame[origin[1]:, origin[0]:]
+                alpha = ink.astype(np.float32)[..., None] / 255
+                region[:] = region * (1 - alpha) + segs[-1].color * alpha
+
+            show_tool = guide.update(t) if guide else True
+            if vcfg.show_pen and show_tool and (not guide or paths or t < art_end):
+                tip, lifted, idx = _pen_position(segs, k, t, rest, exit_pt, draw_end, pen_out)
                 if tip is not None:
                     sg = segs[idx]
                     paint = sg.color if sg.color is not None else surface.color
@@ -511,11 +686,18 @@ def render_video(
                     if vcfg.hand:
                         key = "photo" if vcfg.hand_photo else tool
                         if key not in rigs:
+                            photo = vcfg.hand_photo or (str(HAND_GRIPS[vcfg.hand_style][tool]) if vcfg.natural_hand else None)
                             rigs[key] = HandRig(W, H, tool, vcfg.skin, vcfg.sleeve_color,
-                                                photo=vcfg.hand_photo or None)
-                        rigs[key].draw(frame, tip, lifted, paint)
+                                                photo=photo, fps=fps, shirt=vcfg.shirt)
+                        rig = rigs[key]
+                        if last_rig is not None and last_rig is not rig:
+                            rig.rotation = last_rig.rotation
+                        rig.draw(frame, tip, lifted, paint)
+                        last_rig = rig
                     else:
                         draw_tool(frame, tip, lifted, tool, paint)
+            if guide:
+                guide.draw(frame, t)
             if vcfg.watermark:
                 fs = min(W, H) / 1400
                 cv2.putText(frame, vcfg.watermark, (int(W * 0.03), int(H - H * 0.03)),
@@ -537,16 +719,20 @@ def render_video(
     return info
 
 
-def _pen_position(segs, k, t, rest, exit_pt, draw_end):
+def _pen_position(segs, k, t, rest, exit_pt, draw_end, pen_out=PEN_OUT):
     """Where the tool tip is at time t, how high it is lifted (0..1), and which stroke it is on."""
     if not segs or t < segs[0].t_move:
         return None, 1.0, 0
     if t >= draw_end:
-        u = (t - draw_end) / PEN_OUT
+        u = (t - draw_end) / pen_out
         if u >= 1:
             return None, 1.0, len(segs) - 1
         return segs[-1].pts[-1] + (exit_pt - segs[-1].pts[-1]) * _ease(u), 1.0, len(segs) - 1
     k = min(k, len(segs) - 1)
+    # The ink cursor advances at t_end, before the next move begins.
+    # Stay at the previous endpoint during that pause.
+    if k and t < segs[k].t_move:
+        k -= 1
     # find the stroke whose time window contains t (k is the earliest unfinished one)
     while k + 1 < len(segs) and t >= segs[k + 1].t_move:
         k += 1

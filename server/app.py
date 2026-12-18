@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from inkmotion import (FORMATS, STYLES, DrawConfig, StrokeSet, VideoConfig, extract_strokes, load_image,
                        render_still, render_video)
 
+from inkmotion.tutorials import LESSONS, lesson
 from inkmotion.handphoto import analyse, cut_out, decode_image
 
 from .jobs import JobQueue
@@ -45,6 +46,8 @@ def _bad(e: Exception) -> HTTPException:
 # ---------------------------------------------------------------- strokes (cached)
 def get_strokes(pid: str, draw: dict | None) -> tuple[StrokeSet, DrawConfig]:
     meta = store.load(pid)
+    if meta.get("tutorial"):
+        return lesson(meta["tutorial"]).drawing, DrawConfig()
     cfg = DrawConfig.from_dict(draw if draw is not None else (meta.get("draw") or {}))
     cache = store.path(pid, f"strokes_{cfg.key()}.json")
     if cache.exists():  # same analysis settings -> no need to analyse the image again
@@ -58,7 +61,25 @@ def get_strokes(pid: str, draw: dict | None) -> tuple[StrokeSet, DrawConfig]:
 @app.get("/api/options")
 def options():
     return {"styles": STYLES, "formats": {k: list(v) for k, v in FORMATS.items()},
+            "tutorials": {key: {"name": name, "group": group} for key, (name, group, _) in LESSONS.items()},
             "draw_defaults": DrawConfig().__dict__, "video_defaults": VideoConfig().__dict__}
+
+
+@app.post("/api/tutorials/{key}")
+def create_tutorial(key: str):
+    if key not in LESSONS:
+        raise HTTPException(404, "Unknown tutorial")
+    item = lesson(key)
+    cfg = VideoConfig(duration=240, format="landscape", supplies=False, ink_color="#182d4c")
+    image = render_still(item.drawing, VideoConfig(format="square", ink_color=cfg.ink_color))
+    png = cv2.imencode(".png", image)[1].tobytes()
+    meta = store.create(f"How to draw - {item.title}", png, ".png")
+    pid = meta["id"]
+    store.path(pid, "drawing.png").write_bytes(png)
+    store.path(pid, "drawing.svg").write_text(item.drawing.to_svg())
+    return store.update(pid, tutorial=key, steps=item.steps, video=cfg.__dict__,
+                        size=[image.shape[1], image.shape[0]], stats=item.drawing.stats(),
+                        status="processed")
 
 
 @app.post("/api/projects")
@@ -98,7 +119,8 @@ def delete_project(pid: str):
 @app.post("/api/projects/{pid}/process")
 def process(pid: str, draw: dict = Body(default={})):
     """Analyse the image into strokes (fast, so it runs right away)."""
-    _project(pid)
+    if _project(pid).get("tutorial"):
+        raise HTTPException(400, "Tutorials already have ordered drawing steps")
     try:
         ss, cfg = get_strokes(pid, draw)
     except ValueError as e:
@@ -140,8 +162,14 @@ def remove_audio(pid: str):
 
 def _start(pid: str, video: dict, preview: bool):
     meta = _project(pid)
+    tutorial = lesson(meta["tutorial"]) if meta.get("tutorial") else None
     try:
-        vcfg = VideoConfig.from_dict({**video, "preview": preview})
+        settings = {**meta["video"], **video} if tutorial else video
+        vcfg = VideoConfig.from_dict({**settings, "preview": preview})
+        if tutorial:
+            if not 180 <= vcfg.duration <= 360:
+                raise ValueError("Tutorial length must be 180 to 360 seconds")
+            vcfg.show_original_at_end = False
     except (ValueError, TypeError) as e:
         raise _bad(e)
     use_audio = bool(video.get("use_audio", True)) and meta.get("audio")
@@ -154,17 +182,17 @@ def _start(pid: str, video: dict, preview: bool):
     kind = "preview" if preview else "render"
 
     def run(job):
-        ss, _ = get_strokes(pid, None)
+        ss = tutorial.drawing if tutorial else get_strokes(pid, None)[0]
         out = "preview.mp4" if preview else f"drawing_{vcfg.format}.mp4"
-        img = load_image(store.path(pid, meta["image"]))
-        info = render_video(ss, vcfg, store.path(pid, out), original=img,
+        img = None if tutorial else load_image(store.path(pid, meta["image"]))
+        info = render_video(ss, vcfg, store.path(pid, out), original=img, lesson=tutorial,
                             audio_path=store.path(pid, meta["audio"]) if use_audio else None,
                             progress=lambda f: setattr(job, "progress", f), cancel=job.cancel)
         m = store.load(pid)
         m["outputs"][kind] = out
         m["status"] = "rendered" if not preview else m["status"]
-        if not preview:
-            m["video"] = {**vcfg.__dict__, "hand_photo": hand_id}
+        # Restore the last successful settings even if only a preview was made.
+        m["video"] = {**vcfg.__dict__, "hand_photo": hand_id, "preview": False}
         m["last_render"] = info["size"]
         store.save(m)
         return out

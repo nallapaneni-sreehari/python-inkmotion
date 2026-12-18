@@ -142,24 +142,6 @@ def paint_layers(
 
 
 # ---------------------------------------------------------------- styles built on the brush engine
-def _soft_subject(gray: np.ndarray) -> np.ndarray:
-    """Subject mask with a soft edge (0..1), so the drawing fades into the paper."""
-    from .strokes import subject_mask
-    scale = max(gray.shape) / 1200
-    fg = subject_mask(gray).astype(np.float32)
-    return cv2.GaussianBlur(fg, (0, 0), 18 * scale + 2)
-
-
-def _keep_on_subject(strokes: list[Stroke], soft: np.ndarray, min_v: float = 0.35) -> list[Stroke]:
-    h, w = soft.shape
-    out = []
-    for s in strokes:
-        x, y = s.points[len(s.points) // 2]
-        if soft[min(int(y), h - 1), min(int(x), w - 1)] >= min_v:
-            out.append(s)
-    return out
-
-
 def _tone_flow(t: np.ndarray, region: np.ndarray, scale: float, gap: float, length: float,
                rot_deg: float, px: float, opacity: float, priority: int, seed: int,
                detail: np.ndarray | None = None) -> list[Stroke]:
@@ -202,16 +184,13 @@ def realistic_pencil(img: np.ndarray, gray: np.ndarray, cfg) -> list[Stroke]:
     light construction lines -> soft tone with a blending stump -> pencil strokes
     along the form shaded to the photo's tone (two passes, the second crossing in
     the darks) -> crisp dark detail lines."""
-    from .strokes import edge_strokes, tight_subject_mask
+    from .strokes import edge_strokes
     scale = max(gray.shape) / 1200
-    fg = tight_subject_mask(gray, img).astype(np.float32)
-    soft = cv2.GaussianBlur(fg, (0, 0), 2.5 * scale + 1)
+    # Retain tones throughout the scene. Stroke ordering separates the two passes.
     g = gray.astype(np.float32)
-    sel = soft > 0.5
-    lo, hi = np.percentile(g[sel] if sel.any() else g, [1, 99.5])
+    lo, hi = np.percentile(g, [1, 99.5])
     t = np.clip((g - lo) / max(hi - lo, 1) * 255, 0, 255)
     t = 255 * (t / 255) ** 1.1                            # keep the highlights bright
-    t = 255 - (255 - t) * soft                            # background stays clean paper
     t = cv2.GaussianBlur(t, (0, 0), 0.7 * scale + 0.3)
     ref = cv2.cvtColor(t.astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
@@ -220,13 +199,11 @@ def realistic_pencil(img: np.ndarray, gray: np.ndarray, cfg) -> list[Stroke]:
         ref, [r * scale for r in (12, 7)], threshold=10, darken=True, max_len=10, min_len=3, curvature=0.8,
         brush_for=lambda R: "soft", opacity_for=lambda R: 0.6,
         color_for=lambda c, R: np.clip(255 - (255 - c) * 0.6, 0, 255), priority0=10,
-        # keep the soft stump away from the outline (its blur would glow past it)
-        skip=cv2.erode(fg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(30 * scale) | 1,) * 2)) < 0.5,
     )
     # 2. pencil strokes along the form, toned to the photo
     d = float(np.clip(cfg.detail, 0, 1))
     gap = max(1.6, (cfg.hatch_spacing / 9) * (3.0 - 1.2 * d) * scale)
-    shaded = (t < 236) & (fg > 0)
+    shaded = t < 236
     from .strokes import line_map
     busy = cv2.GaussianBlur((line_map(gray, cfg) > 0).astype(np.float32), (0, 0), 6 * scale + 1)
     busy = np.clip(busy / max(float(np.percentile(busy, 98)), 1e-3), 0, 1)
@@ -234,7 +211,7 @@ def realistic_pencil(img: np.ndarray, gray: np.ndarray, cfg) -> list[Stroke]:
     darks = (t < 120) & shaded
     cross = _tone_flow(t, darks, scale, gap * 1.4, 18 * scale + 5, 35, 1.8 * scale + 0.6, 0.8, 13, seed=22, detail=busy)
     # 3. lines: light construction lines first, crisp dark details last
-    lines = _keep_on_subject(edge_strokes(gray, cfg, variation=0.8), soft)
+    lines = edge_strokes(gray, cfg, variation=0.8)
     for s in lines:
         s.brush, s.opacity, s.width = "pencil", 0.35, 1.0
     accents = [Stroke(0, "detail", 0.9, s.points.copy(), priority=20, widths=s.widths, opacity=0.7, brush="pencil")
@@ -273,23 +250,18 @@ def _quantize(img: np.ndarray, k: int) -> np.ndarray:
 
 def color_painting(img: np.ndarray, gray: np.ndarray, cfg) -> list[Stroke]:
     """Digital illustration: flat colour shapes painted with a brush, ink lines on top,
-    background left white."""
+    retaining the background for the return pass."""
     from .strokes import edge_strokes
     scale = max(gray.shape) / 1200
     sm = img
     for _ in range(3):
         sm = cv2.bilateralFilter(sm, 9, 35, 9)
     q = cv2.medianBlur(_quantize(sm, 14), 5)
-    from .strokes import tight_subject_mask
-    fg = tight_subject_mask(gray, img).astype(np.float32)
-    soft = cv2.GaussianBlur(fg, (0, 0), 2 * scale + 1)[..., None]   # crisp edge, no grey halo
-    paper = np.array([246, 249, 250], np.float32)        # background = the paper colour, so no white edge
-    ref = (q * soft + paper * (1 - soft)).astype(np.uint8)
     paint = paint_layers(
-        ref, [r * scale for r in (14, 7, 3.5)], threshold=14, max_len=20, min_len=3, curvature=0.6,
+        q, [r * scale for r in (14, 7, 3.5)], threshold=14, max_len=20, min_len=3, curvature=0.6,
         brush_for=lambda R: "flat", opacity_for=lambda R: 1.0, priority0=10,
     )
-    lines = _keep_on_subject(edge_strokes(gray, cfg, detail=cfg.detail * 0.8, variation=0.9), soft[..., 0])
+    lines = edge_strokes(gray, cfg, detail=cfg.detail * 0.8, variation=0.9)
     for s in lines:  # ink lines over the colour
         s.brush, s.color, s.opacity, s.width = "pen", (38, 30, 28), 0.9, 0.9
         s.priority += 30

@@ -8,10 +8,14 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, fields
 
-ENGINE_VERSION = 4  # bump when stroke extraction changes, so cached strokes are rebuilt
+DEFAULT_SIGNATURE = "InkScape Art Studio"
+
+ENGINE_VERSION = 6  # bump when stroke extraction changes, so cached strokes are rebuilt
 
 STYLES = ("realistic", "pencil", "oil", "paint", "ballpoint", "outline", "ink", "hatch", "stipple", "single_line")
 
+HAND_STYLES = ("classic", "rose", "umber")
+SHIRTS = ("cotton", "linen", "plaid")
 SKIN_TONES = ("light", "medium", "tan", "dark")
 
 FORMATS = {
@@ -67,6 +71,11 @@ class VideoConfig:
     watermark: str = ""
     preview: bool = False        # quick low-resolution render
     show_original_at_end: bool = False  # fade the original image in at the end
+    hand_style: str = "classic"
+    shirt: str = "cotton"
+    natural_hand: bool = True          # match the calibrated grip to each stroke
+    signature: str = DEFAULT_SIGNATURE
+    supplies: bool = True
 
     def size(self) -> tuple[int, int]:
         if self.format not in FORMATS:
@@ -79,6 +88,8 @@ class VideoConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "VideoConfig":
+        if "natural_pencil" in d and "natural_hand" not in d:
+            d = {**d, "natural_hand": d["natural_pencil"]}
         names = {f.name for f in fields(cls)}
         cfg = cls(**{k: v for k, v in d.items() if k in names})
         cfg.size()  # validates format
@@ -86,6 +97,10 @@ class VideoConfig:
             raise ValueError("Duration must be between 1 and 600 seconds")
         if cfg.fps not in (24, 25, 30, 60):
             raise ValueError("FPS must be 24, 25, 30 or 60")
+        if not isinstance(cfg.signature, str) or len(cfg.signature) > 60:
+            raise ValueError("Signature must be at most 60 characters")
+        if cfg.hand_style not in HAND_STYLES or cfg.shirt not in SHIRTS:
+            raise ValueError("Unknown hand style or shirt")
         if cfg.skin not in SKIN_TONES:
             raise ValueError(f"Skin tone must be one of: {', '.join(SKIN_TONES)}")
         return cfg

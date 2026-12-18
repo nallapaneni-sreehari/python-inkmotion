@@ -7,6 +7,7 @@ polylines -> smooth and resample
 """
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,12 +55,18 @@ class StrokeSet:
     continuous: bool = False  # single-line style: pen never lifts
     medium: str = "pen"       # pen | pencil | ballpoint | oil | paint
 
+    subject_count: int = 0  # first background index, zero for a single pass
+    silhouette: np.ndarray | None = None  # paint boundary at analysis resolution
+
     def to_json(self) -> dict:
         return {
             "width": self.width,
             "height": self.height,
             "continuous": self.continuous,
             "medium": self.medium,
+            "subject_count": self.subject_count,
+            **({"silhouette": base64.b64encode(cv2.imencode(".png", self.silhouette)[1]).decode("ascii")}
+               if self.silhouette is not None else {}),
             "strokes": [
                 {"id": s.id, "kind": s.kind, "width": round(s.width, 3), "priority": s.priority,
                  "points": np.round(s.points, 1).tolist(),
@@ -77,6 +84,9 @@ class StrokeSet:
         return cls(
             width=d["width"], height=d["height"], continuous=d.get("continuous", False),
             medium=d.get("medium", "pen"),
+            subject_count=d.get("subject_count", 0),
+            silhouette=cv2.imdecode(np.frombuffer(base64.b64decode(d["silhouette"]), np.uint8),
+                                    cv2.IMREAD_GRAYSCALE) if "silhouette" in d else None,
             strokes=[Stroke(s["id"], s["kind"], s["width"], np.asarray(s["points"], np.float32),
                             s.get("priority", 0),
                             np.asarray(s["widths"], np.float32) if "widths" in s else None,
@@ -392,31 +402,6 @@ def subject_mask(gray: np.ndarray) -> np.ndarray:
     return ~bg
 
 
-def tight_subject_mask(gray: np.ndarray, img: np.ndarray | None = None) -> np.ndarray:
-    """Like subject_mask but hugging the subject's outline (hair, shoulders).
-
-    subject_mask keeps a padded blob; GrabCut (colour models for subject and
-    backdrop, seeded from that blob) trims the band of backdrop around it."""
-    fg = subject_mask(gray)
-    if fg.all():
-        return fg
-    src = img if img is not None else cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    s = min(1.0, 600 / max(gray.shape))
-    small = cv2.resize(src, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-    m = cv2.resize(fg.astype(np.uint8), (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST)
-    gc = np.where(m > 0, cv2.GC_PR_FGD, cv2.GC_BGD).astype(np.uint8)
-    k = max(9, round(max(small.shape) / 15) | 1)
-    gc[cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0] = cv2.GC_FGD
-    try:
-        cv2.setRNGSeed(4)
-        cv2.grabCut(small, gc, None, np.zeros((1, 65)), np.zeros((1, 65)), 5, cv2.GC_INIT_WITH_MASK)
-    except cv2.error:
-        return fg
-    out = ((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)).astype(np.uint8) * 255
-    out = cv2.resize(out, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR) > 127
-    return out if out.mean() > 0.02 else fg
-
-
 def hand_hatch(mask: np.ndarray, angle: float, spacing: int, rng: np.random.Generator,
                piece: tuple[int, int] = (14, 44)) -> list[np.ndarray]:
     """Hatching drawn like a hand: short strokes along parallel lines, with a
@@ -596,7 +581,7 @@ def pencil_strokes(gray: np.ndarray, cfg: DrawConfig) -> list[Stroke]:
 
 # ---------------------------------------------------------------- main entry
 def extract_strokes(image: str | Path | np.ndarray, cfg: DrawConfig) -> StrokeSet:
-    from .order import order_strokes  # local import keeps modules independent
+    from .order import foreground_mask, order_strokes, split_strokes  # local import keeps modules independent
 
     img = load_image(image) if not isinstance(image, np.ndarray) else image
     img = resize_to_work(img, cfg.work_size)
@@ -625,13 +610,29 @@ def extract_strokes(image: str | Path | np.ndarray, cfg: DrawConfig) -> StrokeSe
     else:
         raise ValueError(cfg.style)
 
-    strokes = order_strokes(strokes)
+    subject_count = 0
+    silhouette = None
+    mask = foreground_mask(img) if len(strokes) > 1 else None
+    continuous = cfg.style == "single_line"
+    if mask is not None:
+        subject, background = split_strokes(strokes, mask)
+        if subject and background:
+            first = order_strokes(subject, continuous=continuous)
+            strokes = first + order_strokes(background, continuous=continuous, bottom_up=True)
+            if not continuous:
+                subject_count = len(first)
+                if cfg.style in ("oil", "paint"):
+                    silhouette = mask.astype(np.uint8) * 255
+        else:
+            mask = None
+    if mask is None:
+        strokes = order_strokes(strokes, continuous=continuous)
     if cfg.style == "single_line" and strokes:
         # one continuous line: the pen never lifts, jumps become connecting lines
         strokes = [Stroke(0, "outline", 1.0, np.vstack([s.points for s in strokes]),
                           widths=np.concatenate([s.point_widths() for s in strokes]))]
     for i, s in enumerate(strokes):
         s.id = i
-    return StrokeSet(w, h, strokes, continuous=cfg.style == "single_line",
+    return StrokeSet(w, h, strokes, continuous=continuous, subject_count=subject_count, silhouette=silhouette,
                      medium={"pencil": "pencil", "realistic": "pencil", "ballpoint": "ballpoint",
                              "oil": "oil", "paint": "paint"}.get(cfg.style, "pen"))

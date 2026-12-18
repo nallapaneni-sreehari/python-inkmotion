@@ -4,7 +4,7 @@ The hand is built once per size from simple shapes. Fingers, thumb, forearm and 
 tubes made from a union of spheres; the back of the hand is a flat dome with knuckle bumps and
 tendons. It is lit like a 3D object (normals from a height map, diffuse + specular light, a warm
 subsurface tint in the shade), with soft contact shadows between overlapping parts, nails,
-knuckle creases and skin texture. The sleeve is a lit cylinder that runs off the frame.
+knuckle creases and skin texture. The selected fabric follows the wrist off the frame.
 
 At render time `HandRig.draw` places it with one warpAffine per frame. The hand turns a little as
 if the forearm pivots at the elbow, grows slightly when the pen lifts, and casts a shadow on the
@@ -12,11 +12,14 @@ paper that touches the paper at the pen tip.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
+
+from .config import SHIRTS
 
 SKINS = {  # BGR albedo
     "light": (165, 192, 236),
@@ -430,13 +433,13 @@ def _finish(b: _Builder, sleeve: tuple) -> Sprite:
                   hem, FORE.copy(), SLEEVE_R * R)
 
 
-def cast_shadow(A: np.ndarray, anchor, R: float, hem, fore) -> np.ndarray:
+def cast_shadow(A: np.ndarray, anchor, R: float, hem, fore, height=0.17) -> np.ndarray:
     """Shadow of the hand on the paper. Parts further from the tip are higher above the paper, so
     their shadow moves further; it touches the paper at the tip and stops at the sleeve hem."""
     h, w = A.shape
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     dist = np.hypot(xx - anchor[0], yy - anchor[1]) / R
-    z = np.clip(0.42 * dist, 0, 0.17) * R
+    z = np.clip(0.42 * dist, 0, height) * R
     soft = cv2.GaussianBlur(A, (0, 0), 0.010 * R + 1)
     shadow = cv2.remap(soft, (xx - z * SHADOW_DIR[0]).astype(np.float32),
                        (yy - z * SHADOW_DIR[1]).astype(np.float32), cv2.INTER_LINEAR)
@@ -445,50 +448,43 @@ def cast_shadow(A: np.ndarray, anchor, R: float, hem, fore) -> np.ndarray:
     return (shadow * np.clip(0.5 - along / 0.08, 0, 1)).astype(np.float32)
 
 
-def sleeve_strip(R: float, color, r: float):
-    """Cross-section of the sleeve (columns across the arm, rows along it), lit like a cylinder."""
-    pad = 3
-    cols = int(2 * r) + 2 * pad
-    u = (np.arange(cols) + 0.5 - cols / 2) / r                      # -1..1 across the sleeve
-    cover = np.clip((1 - np.abs(u)) * r + 0.5, 0, 1)
-    c = np.clip(u, -0.999, 0.999)
-    across = np.array([-FORE[1], FORE[0]])
-    fold = 0.10 * np.sin(c * 7.0 + 0.8)                              # a couple of soft fabric folds
-    nx, ny = (c + fold) * across[0], (c + fold) * across[1]
-    nz = np.sqrt(np.maximum(1 - c * c, 0)) * 0.9 + 0.1
-    n = np.stack([nx, ny, nz], 1)
-    n /= np.linalg.norm(n, axis=1, keepdims=True)
-    diff = np.clip(n @ LIGHT, 0, 1)
-    spec = np.clip(n @ HALF, 0, 1) ** 12
-    alb = np.array(color, np.float32)
-    row = alb[None, :] * (0.30 + 0.80 * diff)[:, None] + 255 * 0.06 * spec[:, None]
+@lru_cache(maxsize=3)
+def _shirt(shirt):
+    if shirt not in SHIRTS:
+        raise ValueError("Unknown shirt")
+    path = Path(__file__).with_name("assets") / ("sleeve.png" if shirt == "cotton" else f"{shirt}.png")
+    return cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
 
-    hem = max(3, int(0.05 * R))
-    gap = max(3, int(0.03 * R))                                       # sleeve shadow on the forearm
-    rows = 2 + gap + hem + 2
-    img = np.zeros((rows, cols, 4), np.float32)
-    for i in range(gap):
-        img[2 + i, :, 3] = 0.32 * ((i + 1) / gap) ** 1.5 * cover * 0.85
-    for i in range(hem + 2):
-        v = 2 + gap + i
-        shade = 1.0
-        if i < hem:
-            shade = 0.88 + 0.12 * (i / hem)                           # turned-up hem
-            if i == 0:
-                shade = 0.70
-            if i == hem - 1:
-                shade = 0.80                                          # seam line
-        img[v, :, :3] = row * shade
-        img[v, :, 3] = cover
-    fade = max(2.0, 0.05 * R)                                         # soft shadow edge (pixels)
-    cols_s = int(2 * (r + fade)) + 6
-    x = np.abs(np.arange(cols_s) + 0.5 - cols_s / 2)
-    soft = np.clip((r + fade / 2 - x) / fade, 0, 1)                  # 0 at the edge columns
-    ramp = max(3, int(0.08 * R))                                     # the sleeve shadow fades in
-    sh = np.zeros((2 + ramp + 2, cols_s), np.float32)
-    for i in range(ramp + 2):
-        sh[2 + i] = soft * min(1.0, (i + 1) / ramp)
-    return img, sh, 2 + gap, 2 + ramp / 2
+
+@lru_cache(maxsize=5)
+def sleeve_strip(R: float, color, r: float, shirt="cotton"):
+    """Fit the fabric cuff to the wrist. Rows run from the cuff toward the elbow."""
+    # The cuff spans y=197..610 in the cutout, with its seam near x=20.
+    scale = 2 * r / 413
+    fabric = cv2.resize(_shirt(shirt), None, fx=scale, fy=scale,
+                        interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    fabric = cv2.transpose(fabric)
+    # Centre the cuff on the wrist, leaving room for the wider forearm.
+    pad = max(3, round(0.055 * R))
+    fabric = cv2.copyMakeBorder(fabric, pad, 0, pad, pad + round(82 * scale), cv2.BORDER_CONSTANT)
+    strip = fabric.astype(np.float32)
+    strip[..., 3] /= 255
+    # Preserve stitch highlights and folds when tinting the navy shirt.
+    rgb = strip[..., :3]
+    if shirt == "cotton":
+        navy = np.array([85, 58, 43], np.float32)
+        tint = np.asarray(color, np.float32)
+        rgb[:] = rgb * (tint + 16) / (navy + 16)
+    # Continue only the fabric beyond the button on wide frames.
+    tail = strip[round(0.55 * len(strip)):]
+    extra = max(0, round(4.2 * R) - len(strip))
+    if extra:
+        extension = cv2.copyMakeBorder(tail, 0, extra, 0, 0, cv2.BORDER_REFLECT)
+        strip = np.concatenate([strip, extension[len(tail):]])
+    alpha = strip[..., 3]
+    shadow = cv2.GaussianBlur(alpha, (0, 0), max(1.0, R * 0.018))
+    seam = pad + 20 * scale
+    return strip, shadow, seam, seam
 
 
 # ---------------------------------------------------------------- placing it in a frame
@@ -501,19 +497,33 @@ class HandRig:
     """Draws the hand into frames of one size."""
 
     def __init__(self, W: int, H: int, tool: str = "pen", skin: str = "medium", sleeve: str = "#2b3a55",
-                 size: float = 1.0, photo: str | None = None):
+                 size: float = 1.0, photo: str | None = None, fps: int = 30, shirt: str = "cotton"):
         self.W, self.H = W, H
         self.U = 0.50 * min(W, H) * size                              # pixels per hand unit
         if photo:
             from .handphoto import photo_sprite
             self.sp = photo_sprite(photo, _hex_bgr(sleeve), int(round(self.U)))
+            if self.sp.paint is not None:
+                # Recolour only this render's copy of the cached brush.
+                self.sp = replace(self.sp, rgb=self.sp.rgb.copy())
         else:
             self.sp = build_sprite(tool, skin, _hex_bgr(sleeve), int(min(self.U, 620)))
+        if shirt != "cotton":
+            # Share the same grip cache across outfits, including uploaded hands.
+            strip, shadow, seam, v0 = sleeve_strip(self.sp.R, None, self.sp.sleeve_r, shirt)
+            self.sp = replace(self.sp, strip=strip, strip_shadow=shadow, strip_v0=seam, shadow_v0=v0)
         self.k = self.U / self.sp.R
         self.elbow_ref = np.array([W / 2, H / 2]) + FORE * 1.15 * max(W, H)
         self.base_ang = np.arctan2(FORE[1], FORE[0])
         # turn the sprite so its forearm points the way the built-in hand's does (toward the lower right)
         self.turn = self.base_ang - float(np.arctan2(self.sp.fore[1], self.sp.fore[0]))
+        self.photo = bool(photo)
+        self.rotation = None
+        self.fps = fps
+        if photo:
+            # A photographed grip already has a bent wrist. Keep the shaft
+            # rising away from the paper as the forearm swings across the page.
+            self.turn += np.deg2rad(24) - self.base_ang
         self._paint = None
         self.strip_rgb = np.clip(self.sp.strip[..., :3], 0, 255).astype(np.uint8)
         self.strip_a = np.ascontiguousarray(self.sp.strip[..., 3])
@@ -541,8 +551,16 @@ class HandRig:
         sp = self.sp
         tip = np.asarray(tip, np.float64)
         self._recolour(paint)
-        th = self.angle(tip) + self.turn
-        s = self.k * (1 + 0.07 * lifted)
+        th = self.angle(tip)
+        if self.photo:
+            # Rotate the forearm more slowly than the point moves. Preserve
+            # exact contact at the anchor even on short, rapid shading strokes.
+            th *= 0.38
+            if self.rotation is not None:
+                th = self.rotation + np.clip(th - self.rotation, -0.65 / self.fps, 0.65 / self.fps)
+            self.rotation = th
+        th += self.turn
+        s = self.k * (1 + (0.008 if self.photo else 0.07) * lifted)
         c, si = np.cos(th) * s, np.sin(th) * s
         A = np.array([[c, -si], [si, c]])
         t = tip - A @ sp.anchor
@@ -550,14 +568,15 @@ class HandRig:
         H, W = frame.shape[:2]
 
         # shadow on the paper: further away and fainter while the pen is in the air
-        lift_off = SHADOW_DIR * self.U * 0.10 * lifted
+        lift_off = SHADOW_DIR * self.U * (0.035 if self.photo else 0.10) * lifted
         Msh = M.copy()
         Msh[:, 2] += lift_off
         self._blend(frame, sp.shadow, None, Msh, strength=0.30 - 0.08 * lifted)
         # sleeve shadow and sleeve
         fore = A @ sp.fore / s
         hem = M @ np.array([*sp.hem, 1.0])
-        self._strip(frame, sp.strip_shadow, None, hem + SHADOW_DIR * self.U * (0.14 + 0.10 * lifted), fore,
+        cuff_height = 0.055 if self.photo else 0.14
+        self._strip(frame, sp.strip_shadow, None, hem + SHADOW_DIR * self.U * cuff_height + lift_off, fore,
                     s, sp.shadow_v0, strength=0.26 - 0.06 * lifted)
         self._blend(frame, sp.rgb, sp.alpha, M)
         self._strip(frame, self.strip_a, self.strip_rgb, hem, fore, s, sp.strip_v0)
@@ -588,11 +607,11 @@ class HandRig:
         roi[:] = cv2.blendLinear(src, roi, a, 1 - a)
 
     def _strip(self, frame, alpha, rgb, hem, fore, s, v0: float, strength: float = 1.0):
-        """Sleeve from the hem off the frame: the strip's last row repeats along the arm."""
+        """Project the fabric along the arm with room for its widest folds."""
         sp = self.sp
         H, W = frame.shape[:2]
         across = np.array([-fore[1], fore[0]])
-        r = sp.sleeve_r * s
+        r = alpha.shape[1] * s / 2
         far = hem + fore * 3 * max(W, H)
         back = hem - fore * v0 * s
         pts = np.array([back + across * r * 1.1, back - across * r * 1.1, far + across * r * 1.1, far - across * r * 1.1])

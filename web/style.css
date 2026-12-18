@@ -16,7 +16,26 @@ aside { overflow-y: auto; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
 h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 10px; }
 label { display: block; margin-bottom: 10px; font-size: 13px; }
-label output { float: right; color: var(--muted); }
+label output, .draw-field output { float: right; color: var(--muted); }
+.draw-field { margin-bottom: 10px; font-size: 13px; }
+.draw-field label { display: inline; }
+button.draw-help {
+  display: inline-grid; place-items: center; vertical-align: middle;
+  width: 18px; height: 18px; padding: 0; margin: 0 0 0 6px; border-radius: 50%;
+  background: transparent; color: var(--muted); border: 1px solid currentColor;
+  font: 600 12px/1 system-ui; cursor: help;
+}
+button.draw-help:hover, button.draw-help:focus-visible {
+  color: var(--accent-text); background: var(--accent); border-color: var(--accent);
+}
+.draw-tip {
+  position: fixed; z-index: 10; width: min(286px, calc(100vw - 20px));
+  padding: 11px 13px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 4px 18px #0003;
+  font-size: 13px; pointer-events: none;
+}
+.draw-tip div { margin-top: 5px; }
+.draw-tip strong { color: var(--accent); }
 label.check { display: flex; gap: 8px; align-items: center; }
 input[type=range], select, input[type=number], input[type=text], input[type=file] { width: 100%; margin-top: 4px; }
 select, input[type=number], input[type=text] { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
@@ -67,3 +86,9 @@ dt { color: var(--muted); } dd { margin: 0; text-align: right; }
   main { grid-template-columns: 1fr; height: auto; }
   .stage { min-height: 60vh; }
 }
+
+#tutorialPicker { border-top: 1px solid var(--line); padding-top: 10px; margin: 12px 0; }
+#tutorialPicker label { font-weight: 600; }
+#lessonSteps { padding-left: 23px; margin-bottom: 0; font-size: 13px; }
+#lessonSteps li { margin-bottom: 7px; padding-left: 3px; }
+#lessonSteps li::marker { color: var(--accent); font-weight: bold; }

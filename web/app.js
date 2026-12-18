@@ -1,9 +1,7 @@
 // InkMotion studio – plain JavaScript, no framework.
 const $ = (id) => document.getElementById(id);
 const DRAW_KEYS = ["style", "detail", "blur", "contrast", "min_length", "simplify", "shade_levels", "hatch_spacing", "stipple_dots"];
-const VIDEO_KEYS = ["format", "duration", "fps", "hold", "line_scale", "ink_color", "watermark", "paper_texture", "skin", "sleeve_color", "show_original_at_end"];
-// rough render speed (frames per second) measured on a normal laptop CPU
-const RENDER_FPS = { landscape: 80, shorts: 80, square: 110, "4k": 20 };
+const VIDEO_KEYS = ["format", "duration", "fps", "hold", "line_scale", "ink_color", "watermark", "signature", "supplies", "paper_texture", "skin", "hand_style", "shirt", "sleeve_color", "show_original_at_end"];
 
 let project = null;   // current project
 let job = null;       // running job
@@ -35,7 +33,8 @@ function videoSettings() {
   const v = readForm(VIDEO_KEYS);
   const d = $("drawer").value;
   v.show_pen = d !== "none";
-  v.hand = d === "hand" || d.startsWith("photo:");
+  v.natural_hand = d === "auto";
+  v.hand = v.natural_hand || d === "hand" || d.startsWith("photo:");
   v.hand_photo = d.startsWith("photo:") ? d.slice(6) : "";
   return v;
 }
@@ -43,6 +42,7 @@ function fillForm(values) {
   if (values && ("show_pen" in values || "hand" in values)) {
     let d = values.show_pen === false ? "none" : values.hand === false ? "pen" : "hand";
     if (d === "hand" && values.hand_photo && hands.some((h) => h.id === values.hand_photo)) d = "photo:" + values.hand_photo;
+    if (d === "hand" && (values.natural_hand ?? values.natural_pencil) !== false) d = "auto";
     $("drawer").value = d;
   }
   for (const [k, v] of Object.entries(values || {})) {
@@ -59,16 +59,113 @@ const HINTS = {
   paint: "Digital illustration: flat colour shapes with ink lines, background left white.",
   ballpoint: "Blue ballpoint pen on notebook paper.",
 };
+const DRAW_HELP = {
+  detail: ["Controls which edges are traced.", "Keeps the strongest shapes.", "Includes faint lines and fine textures, even stray marks."],
+  blur: ["Smooths grain before tracing.", "Leaves the image unfiltered.", "Removes more speckles but can soften fine features."],
+  contrast: ["Boosts local differences between light and dark areas.", "Leaves contrast unchanged.", "Brings out faint edges and can amplify grain."],
+  min_length: ["Filters short marks during tracing.", "Keeps tiny marks such as eyelashes.", "Drops more small marks for a cleaner outline."],
+  simplify: ["Smooths bends along each traced line.", "Preserves tight corners and small wiggles.", "Rounds corners and softens small bends."],
+  shade_levels: ["Sets how many layers of hatching build up shadows.", "One layer gives lighter shadows.", "Up to four layers deepen dark areas."],
+  hatch_spacing: ["Sets the gap between shading strokes.", "Close strokes give denser, darker shading.", "Wide gaps let more paper show through."],
+  stipple_dots: ["Limits how many dots can shade the image.", "Up to 1,000 dots give sparse shading.", "Up to 40,000 dots give denser shading and can take longer to draw."],
+};
+const STYLE_HELP = {
+  realistic: "Builds soft graphite tones with fine pencil marks.",
+  pencil: "Combines pencil outlines with layered shading.",
+  oil: "Builds color with broad brushstrokes first, then smaller ones.",
+  paint: "Paints flat areas of color and finishes with ink outlines.",
+  ballpoint: "Draws in blue ink on lined paper.",
+  outline: "Traces visible edges without shading.",
+  ink: "Combines varied line widths with light shading in dark areas.",
+  hatch: "Layers angled lines to create shadows.",
+  stipple: "Uses more dots in darker areas.",
+  single_line: "Joins outlines into one continuous path, including connecting lines between shapes.",
+};
+function drawingHelp(id, style) {
+  if (id === "style") return ["Choose how the image is drawn. " + STYLE_HELP[style]];
+  if (style === "oil") {
+    if (id === "detail") return ["Sets the size of the final brushstrokes.", "Leaves broader marks.", "Uses smaller strokes for finer features."];
+    return ["Oil painting ignores this setting. " + DRAW_HELP[id][0], ...DRAW_HELP[id].slice(1)];
+  }
+  if (style === "pencil" && id === "shade_levels") {
+    return ["Sets how many pencil layers build up shadows.", "Uses up to four layers for lighter shading.", "Uses up to six layers. Settings 3 and 4 give the same depth."];
+  }
+  return DRAW_HELP[id];
+}
+
+// Keep the tooltip outside the scrolling settings panel so it cannot be clipped.
+let openTip = null;
+function closeTip() {
+  if (openTip) openTip.hidden = true;
+  openTip = null;
+}
+document.querySelectorAll(".draw-field label").forEach((label) => {
+  const input = label.control;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "draw-help";
+  button.textContent = "?";
+  button.setAttribute("aria-label", "Help for " + label.textContent);
+  label.after(button);
+  const tip = document.createElement("div");
+  tip.id = input.id + "-help";
+  tip.hidden = true;
+  tip.className = "draw-tip";
+  tip.setAttribute("role", "tooltip");
+  document.body.append(tip);
+  button.setAttribute("aria-describedby", tip.id);
+  input.setAttribute("aria-describedby", tip.id);
+  function updateTip() {
+    const [text, low, high] = drawingHelp(input.id, $("style").value);
+    tip.textContent = text;
+    if (!low) return;
+    for (const [value, explanation] of [[input.min, low], [input.max, high]]) {
+      const row = document.createElement("div");
+      const number = document.createElement("strong");
+      number.textContent = Number(value).toLocaleString("en-US");
+      row.append(number, " — " + explanation);
+      tip.append(row);
+    }
+  }
+  updateTip();
+  $("style").addEventListener("input", updateTip);
+  function showTip() {
+    closeTip();
+    updateTip();
+    openTip = tip;
+    tip.hidden = false;
+    const rect = button.getBoundingClientRect();
+    tip.style.left = Math.max(10, Math.min(rect.left - 18, innerWidth - tip.offsetWidth - 10)) + "px";
+    const above = rect.top - tip.offsetHeight - 8;
+    tip.style.top = (above >= 10 ? above : rect.bottom + 8) + "px";
+  }
+  button.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") showTip(); });
+  button.addEventListener("focus", showTip);
+  button.addEventListener("click", showTip);
+  function dismiss() {
+    if (openTip === tip) closeTip();
+  }
+  button.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") dismiss(); });
+  button.addEventListener("blur", dismiss);
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTip(); });
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".draw-help")) closeTip(); });
+document.addEventListener("scroll", closeTip, true);
+window.addEventListener("resize", closeTip);
+
 function refreshOutputs() {
   $("styleHint").textContent = HINTS[$("style").value] || "";
   const d = $("drawer").value, hand = currentHand();
   $("skinBox").classList.toggle("hidden", d !== "hand");
-  $("sleeveBox").classList.toggle("hidden", d !== "hand" && !hand);
+  const hasSleeve = d === "hand" || d === "auto" || !!hand;
+  $("handStyleBox").classList.toggle("hidden", d !== "auto");
+  $("shirtBox").classList.toggle("hidden", !hasSleeve);
+  $("sleeveBox").classList.toggle("hidden", !hasSleeve || $("shirt").value !== "cotton");
   $("handEdit").classList.toggle("hidden", !hand);
   if (hand) showHand(hand);
-  document.querySelectorAll("label output").forEach((o) => (o.textContent = $(o.htmlFor).value));
+  document.querySelectorAll("output[for]").forEach((o) => (o.textContent = $(o.htmlFor).value));
   document.querySelectorAll(".style-opt").forEach((d) => d.classList.toggle("hidden", !d.dataset.style.split(" ").includes($("style").value)));
-  updateEstimate();
+  if (project) showStats();
 }
 
 // ---------------------------------------------------------------- tabs
@@ -81,12 +178,31 @@ $("rate").onchange = () => ($("video").playbackRate = Number($("rate").value));
 
 // ---------------------------------------------------------------- project display
 function showProject(p) {
+  const switching = project?.id !== p.id;
+  const leavingLesson = project?.tutorial && !p.tutorial;
   project = p;
+  const guided = !!p.tutorial;
+  $("drawingPanel").classList.toggle("hidden", guided);
+  $("lessonPanel").classList.toggle("hidden", !guided);
+  $("show_original_at_end").closest("label").classList.toggle("hidden", guided);
+  $("duration").min = guided ? 180 : 1;
+  $("duration").max = guided ? 360 : 600;
+  $("durationLabel").textContent = guided ? "Length (180-360 seconds)" : "Video length (seconds)";
+  if (guided) {
+    $("tutorial").value = p.tutorial;
+    $("lessonSteps").replaceChildren(...p.steps.map(text => {
+      const item = document.createElement("li");
+      item.textContent = text;
+      return item;
+    }));
+  } else if (leavingLesson && !p.video) {
+    fillForm(defaults.video_defaults);
+  }
   $("projectName").textContent = `${p.name} · ${p.size?.[0]}×${p.size?.[1]}`;
   $("origImg").src = fileUrl(p.image);
   $("cmpA").src = fileUrl(p.image);
   if (p.draw) fillForm(p.draw);
-  if (p.video) fillForm(p.video);
+  if (switching && p.video) fillForm({ ...defaults.video_defaults, ...p.video });
   $("audioName").textContent = p.audio_name ? `♪ ${p.audio_name}  ` : "";
   if (p.audio_name) {
     const x = document.createElement("button");
@@ -118,15 +234,26 @@ function showStats() {
     for (const [k, n] of Object.entries(s.kinds)) rows.push([`· ${k}`, n.toLocaleString()]);
     rows.push(["Ink length", `${(s.ink_length / 1000).toFixed(1)}k px`]);
   }
-  rows.push(["Est. render", estimate()]);
+  const { duration, fps } = videoSettings();
+  const valid = $("duration").checkValidity() && duration > 0;
+  rows.push(["Video length", valid ? formatTime(duration) : "—"]);
+  rows.push(["Video frames", valid ? (duration * fps).toLocaleString() : "—"]);
   $("stats").innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("");
 }
-function estimate() {
-  const v = videoSettings();
-  const sec = (v.duration * v.fps) / RENDER_FPS[v.format];
-  return sec < 60 ? `~${Math.max(1, Math.round(sec))} s` : `~${Math.round(sec / 60)} min`;
+function formatTime(seconds) {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
-function updateEstimate() { if (project) showStats(); }
+
+$("createTutorial").onclick = async () => {
+  $("createTutorial").disabled = true;
+  say("");
+  try {
+    const p = await postJSON("/api/tutorials/" + $("tutorial").value, {});
+    showProject(p);
+    showTab("drawing");
+  } catch (e) { say(e.message); }
+  finally { $("createTutorial").disabled = false; }
+};
 
 // ---------------------------------------------------------------- upload
 async function upload(file) {
@@ -227,12 +354,16 @@ async function processImage() {
 }
 $("processBtn").onclick = processImage;
 
+let renderStarted = null;
 async function startJob(kind) {
   say("");
+  if (!$("duration").reportValidity()) return;
   try {
     job = await postJSON(`/api/projects/${project.id}/${kind}`, videoSettings());
+    renderStarted = null;
     $("previewBtn").disabled = $("renderBtn").disabled = true;
     $("jobBox").classList.remove("hidden");
+    $("jobEta").textContent = "";
     poll();
   } catch (e) { say(e.message); }
 }
@@ -244,6 +375,16 @@ async function poll() {
   clearTimeout(pollTimer);
   try { job = await api(`/api/jobs/${job.id}`); } catch (e) { say(e.message); return; }
   $("bar").style.width = `${job.progress * 100}%`;
+  if (job.state === "rendering") {
+    renderStarted ??= performance.now();
+    const elapsed = (performance.now() - renderStarted) / 1000;
+    if (elapsed >= 3 && job.progress > 0 && job.progress < 1) {
+      const remaining = Math.ceil(elapsed * (1 - job.progress) / job.progress);
+      $("jobEta").textContent = `Estimated processing time left: ${formatTime(remaining)}`;
+    } else {
+      $("jobEta").textContent = job.progress === 1 ? "Finishing video…" : "";
+    }
+  }
   $("jobText").textContent = `${job.kind === "preview" ? "Preview" : "Final video"}: ${job.state} ${Math.round(job.progress * 100)}%`;
   if (["pending", "rendering"].includes(job.state)) { pollTimer = setTimeout(poll, 700); return; }
   const done = job;
@@ -302,6 +443,17 @@ $("resetBtn").onclick = () => {
 (async function init() {
   const opt = await api("/api/options");
   defaults = opt;
+  const groups = new Map();
+  for (const [key, item] of Object.entries(opt.tutorials || {})) {
+    if (!groups.has(item.group)) {
+      const group = document.createElement("optgroup");
+      group.label = item.group;
+      groups.set(item.group, group);
+      $("tutorial").append(group);
+    }
+    groups.get(item.group).append(new Option(item.name, key));
+  }
+  $("tutorialPicker").classList.toggle("hidden", !groups.size);
   fillForm(opt.draw_defaults);
   fillForm(opt.video_defaults);
   await loadHands().catch(() => {});

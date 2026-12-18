@@ -1,6 +1,7 @@
 # Drawing engine
 opencv-contrib-python-headless>=4.9   # contrib build is needed for cv2.ximgproc.thinning
 numpy>=1.26
+Pillow>=10.1  # Signature lettering and tutorial captions
 
 # Web app
 fastapi>=0.110

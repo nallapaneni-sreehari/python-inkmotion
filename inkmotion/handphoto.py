@@ -19,9 +19,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .config import HAND_STYLES
 from .hand import CUFF, FORE, WRIST, Sprite, cast_shadow, sleeve_strip
 
 TIP_TO_HEM = float(np.linalg.norm(WRIST + FORE * CUFF))   # the 3D hand's tip-to-sleeve span, hand units
+ASSETS = Path(__file__).with_name("assets")
+HAND_GRIPS = {
+    style: {tool: ASSETS / (f"{tool}.png" if style == "classic" else f"{style}-{tool}.png")
+            for tool in ("pencil", "brush", "pen")}
+    for style in HAND_STYLES
+}
+GRIPS = HAND_GRIPS["classic"]
+BUILTIN_TOOLS = {path: tool for grips in HAND_GRIPS.values() for tool, path in grips.items()}
 
 
 # ---------------------------------------------------------------- reading and cutting out
@@ -192,10 +201,36 @@ def analyse(bgra: np.ndarray) -> dict:
     d = np.linalg.norm(cnt - E, axis=1)
     tip = cnt[np.argmax(np.where(thin, d, d * 0.5))]
     hem = E - fore * 0.22 * arm
-    return {"tip": [round(float(tip[0]), 1), round(float(tip[1]), 1)],
+    return _check_wrist(bgra, {"tip": [round(float(tip[0]), 1), round(float(tip[1]), 1)],
             "hem": [round(float(hem[0]), 1), round(float(hem[1]), 1)],
             "fore": [round(float(fore[0]), 4), round(float(fore[1]), 4)],
-            "arm_width": round(float(arm), 1)}
+            "arm_width": round(float(arm), 1)})
+
+
+def _check_wrist(img: np.ndarray, info: dict) -> dict:
+    """Repair a side of the arm mistaken for the cuff, including saved uploads."""
+    tip = np.asarray(info["tip"], float)
+    axis = np.asarray(info["hem"]) - tip
+    length = np.linalg.norm(axis)
+    if length < 1 or axis @ info["fore"] > 0.35 * length:
+        return info
+    # Locate the centre of the thick forearm just inward of the suspect edge.
+    y, x = np.nonzero(img[..., 3] > 128)
+    if not len(x):
+        return info
+    points = np.column_stack((x, y)) - tip
+    axis /= length
+    along = points @ axis
+    section = points[(along > 0.78 * length) & (along < 0.82 * length)]
+    if len(section) < 10:
+        return info
+    centre = section.mean(axis=0)
+    fore = centre / np.linalg.norm(centre)
+    across = section @ [-fore[1], fore[0]]
+    width = np.ptp(across)
+    if width < 1:
+        return info
+    return {**info, "hem": (tip + centre).tolist(), "fore": fore.tolist(), "arm_width": float(width)}
 
 
 def load_hand(path: str | Path) -> tuple[np.ndarray, dict]:
@@ -205,7 +240,7 @@ def load_hand(path: str | Path) -> tuple[np.ndarray, dict]:
     side = path.with_suffix(".json")
     info = json.loads(side.read_text()) if side.exists() else None
     if info and all(k in info for k in ("tip", "hem", "fore", "arm_width")):
-        return img, info
+        return img, _check_wrist(img, info)
     hand = cut_out(img)[0]
     found = analyse(hand)
     if info and "tip" in info:
@@ -229,6 +264,9 @@ def _photo_sprite(path: str, stamp, sleeve: tuple, R: int) -> Sprite:
     fore /= np.linalg.norm(fore)
     span = max(np.linalg.norm(hem - tip), 1.0)
     scale = TIP_TO_HEM * R / span                                     # same size as the 3D hand
+    tool = BUILTIN_TOOLS.get(Path(path))
+    if tool:
+        img = _bleed(img)
     img = cv2.resize(img, None, fx=scale, fy=scale,
                      interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
     tip, hem, arm = tip * scale, hem * scale, info["arm_width"] * scale
@@ -243,7 +281,17 @@ def _photo_sprite(path: str, stamp, sleeve: tuple, R: int) -> Sprite:
     along = (xx - hem[0]) * fore[0] + (yy - hem[1]) * fore[1]
     A *= np.clip((0.25 * arm - along) / 2.0, 0, 1)                    # nothing sticks out past the sleeve
     rgb = np.ascontiguousarray(img[..., :3])
-    shadow = cast_shadow(A, tip, R, hem, fore)
+    shadow = cast_shadow(A, tip, R, hem, fore, height=0.055)
     r = 0.62 * arm
     strip, strip_sh, v0, v0s = sleeve_strip(R, sleeve, r)
-    return Sprite(rgb, A, shadow, tip, float(R), None, strip, strip_sh, v0, v0s, hem, fore, r)
+    paint = None
+    if tool == "brush":
+        # Project onto the bristles from the point to the ferrule, in source pixels.
+        x0, y0 = int(tip[0] - 4), int(tip[1] - 130 * scale - 4)
+        patch = np.s_[y0:int(tip[1] + 5), x0:int(tip[0] + 145 * scale + 5)]
+        base = rgb[patch].astype(np.float32)
+        distance = ((xx[patch] - tip[0]) * 0.78 - (yy[patch] - tip[1]) * 0.625) / scale
+        cover = np.clip((128 - distance) / 55, 0, 1)
+        light = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY)
+        paint = (y0, x0, cover, np.clip(light / 130, 0.5, 1.2), np.maximum(light - 155, 0) * 0.5, base)
+    return Sprite(rgb, A, shadow, tip, float(R), paint, strip, strip_sh, v0, v0s, hem, fore, r)

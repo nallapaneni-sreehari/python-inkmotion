@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>✒️ InkMotion</h1>
-  <span class="sub">image → pen-drawing video</span>
+  <span class="sub">Drawing videos and kids’ tutorials</span>
   <button id="themeBtn" class="ghost" title="Light / dark">🌓</button>
 </header>
 
@@ -17,17 +17,29 @@
   <!-- left: settings -->
   <aside class="left">
     <section>
-      <h2>1 · Image</h2>
+      <h2>1 · Start a project</h2>
       <label class="drop" id="drop">
         <input type="file" id="imageInput" accept=".png,.jpg,.jpeg,.webp" hidden>
         <span>Drop an image here or <u>browse</u><br><small>PNG, JPG, WEBP · up to 20 MB</small></span>
       </label>
+      <div id="tutorialPicker" class="hidden">
+        <label>Or make a kids' tutorial
+          <select id="tutorial"></select>
+        </label>
+        <button id="createTutorial" class="secondary">Create tutorial</button>
+        <small class="muted">3-6 minutes with guided practice. No upload needed.</small>
+      </div>
       <div id="projectName" class="muted"></div>
     </section>
 
-    <section>
+    <section class="hidden" id="lessonPanel">
+      <h2>2 &middot; Lesson steps</h2>
+      <p class="muted">Watch each shape, then take a turn. The orange lines in the example show what to add.</p>
+      <ol id="lessonSteps"></ol>
+    </section>
+    <section id="drawingPanel">
       <h2>2 · Drawing</h2>
-      <label>Style
+      <div class="draw-field"><label for="style">Style</label>
         <select id="style">
           <option value="realistic">Realistic pencil</option>
           <option value="pencil">Pencil sketch</option>
@@ -40,18 +52,18 @@
           <option value="stipple">Stippling</option>
           <option value="single_line">Single line (experimental)</option>
         </select>
-      </label>
-      <label>Detail <output for="detail"></output><input type="range" id="detail" min="0" max="1" step="0.05"></label>
-      <label>Noise reduction <output for="blur"></output><input type="range" id="blur" min="0" max="9" step="1"></label>
-      <label>Contrast <output for="contrast"></output><input type="range" id="contrast" min="0" max="5" step="0.5"></label>
-      <label>Min. stroke length <output for="min_length"></output><input type="range" id="min_length" min="4" max="80" step="2"></label>
-      <label>Smooth lines <output for="simplify"></output><input type="range" id="simplify" min="0" max="3" step="0.1"></label>
+      </div>
+      <div class="draw-field"><label for="detail">Detail</label><output for="detail"></output><input type="range" id="detail" min="0" max="1" step="0.05"></div>
+      <div class="draw-field"><label for="blur">Noise reduction</label><output for="blur"></output><input type="range" id="blur" min="0" max="9" step="1"></div>
+      <div class="draw-field"><label for="contrast">Contrast</label><output for="contrast"></output><input type="range" id="contrast" min="0" max="5" step="0.5"></div>
+      <div class="draw-field"><label for="min_length">Min. stroke length</label><output for="min_length"></output><input type="range" id="min_length" min="4" max="80" step="2"></div>
+      <div class="draw-field"><label for="simplify">Smooth lines</label><output for="simplify"></output><input type="range" id="simplify" min="0" max="3" step="0.1"></div>
       <div class="style-opt" data-style="hatch pencil">
-        <label>Shading depth <output for="shade_levels"></output><input type="range" id="shade_levels" min="1" max="4" step="1"></label>
-        <label>Stroke spacing <output for="hatch_spacing"></output><input type="range" id="hatch_spacing" min="4" max="20" step="1"></label>
+        <div class="draw-field"><label for="shade_levels">Shading depth</label><output for="shade_levels"></output><input type="range" id="shade_levels" min="1" max="4" step="1"></div>
+        <div class="draw-field"><label for="hatch_spacing">Stroke spacing</label><output for="hatch_spacing"></output><input type="range" id="hatch_spacing" min="4" max="20" step="1"></div>
       </div>
       <div class="style-opt" data-style="stipple">
-        <label>Dots <output for="stipple_dots"></output><input type="range" id="stipple_dots" min="1000" max="40000" step="1000"></label>
+        <div class="draw-field"><label for="stipple_dots">Dots</label><output for="stipple_dots"></output><input type="range" id="stipple_dots" min="1000" max="40000" step="1000"></div>
       </div>
       <p class="muted" id="styleHint"></p>
       <button id="processBtn" disabled>Analyse image</button>
@@ -69,7 +81,7 @@
         </select>
       </label>
       <div class="row">
-        <label>Duration (s)<input type="number" id="duration" min="1" max="600" step="1"></label>
+        <label><span id="durationLabel">Video length (seconds)</span><input type="number" id="duration" min="1" max="600" step="1" required></label>
         <label>FPS
           <select id="fps"><option>24</option><option>25</option><option selected>30</option><option>60</option></select>
         </label>
@@ -80,12 +92,31 @@
         <label>Ink colour<input type="color" id="ink_color"></label>
         <label>Watermark<input type="text" id="watermark" placeholder="optional"></label>
       </div>
+      <label>Final signature
+        <input type="text" id="signature" value="InkScape Art Studio" maxlength="60" placeholder="Leave blank for no signature">
+      </label>
+      <label class="check"><input type="checkbox" id="supplies" checked> Show art supplies</label>
       <label class="check"><input type="checkbox" id="paper_texture"> Paper texture</label>
       <label>Drawing hand
         <select id="drawer">
+          <option value="auto">Auto (photorealistic hand)</option>
           <option value="hand">3D hand holding the pen</option>
           <option value="pen">Pen only</option>
           <option value="none">Nothing (lines draw themselves)</option>
+        </select>
+      </label>
+      <label id="handStyleBox">Hand style
+        <select id="hand_style">
+          <option value="classic">Classic ? medium brown</option>
+          <option value="rose">Fair ? rose nails</option>
+          <option value="umber">Umber ? deep brown</option>
+        </select>
+      </label>
+      <label id="shirtBox">Shirt
+        <select id="shirt">
+          <option value="cotton">Cotton ? custom colour</option>
+          <option value="linen">Linen ? ivory</option>
+          <option value="plaid">Flannel ? burgundy plaid</option>
         </select>
       </label>
       <div class="row">
@@ -153,6 +184,7 @@
       <div id="jobBox" class="hidden">
         <div class="bar"><div id="bar"></div></div>
         <div class="row between"><span id="jobText"></span><button id="cancelBtn" class="ghost small">Cancel</button></div>
+        <div id="jobEta" class="muted"></div>
       </div>
       <a id="downloadBtn" class="button hidden" download>⬇ Download MP4</a>
       <p id="msg" class="msg"></p>
