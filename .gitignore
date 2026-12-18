@@ -1,0 +1,11 @@
+# Local Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+
+# User uploads, project metadata and generated renders
+/data/
+/samples/output/

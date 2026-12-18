@@ -1,0 +1,14 @@
+# Drawing engine
+opencv-contrib-python-headless>=4.9   # contrib build is needed for cv2.ximgproc.thinning
+numpy>=1.26
+
+# Web app
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+
+# Only for samples/make_samples.py (cat + portrait test photos) and tests
+scikit-image>=0.22
+pytest>=8,<9                        # pytest 9.2 crashes on start-up here
+
+# Also required on PATH: FFmpeg (https://ffmpeg.org)

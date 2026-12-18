@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InkMotion – Drawing Video Studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>✒️ InkMotion</h1>
+  <span class="sub">image → pen-drawing video</span>
+  <button id="themeBtn" class="ghost" title="Light / dark">🌓</button>
+</header>
+
+<main>
+  <!-- left: settings -->
+  <aside class="left">
+    <section>
+      <h2>1 · Image</h2>
+      <label class="drop" id="drop">
+        <input type="file" id="imageInput" accept=".png,.jpg,.jpeg,.webp" hidden>
+        <span>Drop an image here or <u>browse</u><br><small>PNG, JPG, WEBP · up to 20 MB</small></span>
+      </label>
+      <div id="projectName" class="muted"></div>
+    </section>
+
+    <section>
+      <h2>2 · Drawing</h2>
+      <label>Style
+        <select id="style">
+          <option value="realistic">Realistic pencil</option>
+          <option value="pencil">Pencil sketch</option>
+          <option value="oil">Oil painting</option>
+          <option value="paint">Color painting</option>
+          <option value="ballpoint">Ballpoint pen (notebook)</option>
+          <option value="outline">Outline tracing</option>
+          <option value="ink">Realistic ink</option>
+          <option value="hatch">Crosshatching</option>
+          <option value="stipple">Stippling</option>
+          <option value="single_line">Single line (experimental)</option>
+        </select>
+      </label>
+      <label>Detail <output for="detail"></output><input type="range" id="detail" min="0" max="1" step="0.05"></label>
+      <label>Noise reduction <output for="blur"></output><input type="range" id="blur" min="0" max="9" step="1"></label>
+      <label>Contrast <output for="contrast"></output><input type="range" id="contrast" min="0" max="5" step="0.5"></label>
+      <label>Min. stroke length <output for="min_length"></output><input type="range" id="min_length" min="4" max="80" step="2"></label>
+      <label>Smooth lines <output for="simplify"></output><input type="range" id="simplify" min="0" max="3" step="0.1"></label>
+      <div class="style-opt" data-style="hatch pencil">
+        <label>Shading depth <output for="shade_levels"></output><input type="range" id="shade_levels" min="1" max="4" step="1"></label>
+        <label>Stroke spacing <output for="hatch_spacing"></output><input type="range" id="hatch_spacing" min="4" max="20" step="1"></label>
+      </div>
+      <div class="style-opt" data-style="stipple">
+        <label>Dots <output for="stipple_dots"></output><input type="range" id="stipple_dots" min="1000" max="40000" step="1000"></label>
+      </div>
+      <p class="muted" id="styleHint"></p>
+      <button id="processBtn" disabled>Analyse image</button>
+      <button id="resetBtn" class="secondary">Reset to defaults</button>
+    </section>
+
+    <section>
+      <h2>3 · Video</h2>
+      <label>Format
+        <select id="format">
+          <option value="landscape">YouTube 1920×1080</option>
+          <option value="shorts">Shorts 1080×1920</option>
+          <option value="square">Square 1080×1080</option>
+          <option value="4k">4K 3840×2160</option>
+        </select>
+      </label>
+      <div class="row">
+        <label>Duration (s)<input type="number" id="duration" min="1" max="600" step="1"></label>
+        <label>FPS
+          <select id="fps"><option>24</option><option>25</option><option selected>30</option><option>60</option></select>
+        </label>
+      </div>
+      <label>Hold at end (s)<input type="number" id="hold" min="0" max="30" step="0.5"></label>
+      <label>Line thickness <output for="line_scale"></output><input type="range" id="line_scale" min="0.5" max="3" step="0.1"></label>
+      <div class="row">
+        <label>Ink colour<input type="color" id="ink_color"></label>
+        <label>Watermark<input type="text" id="watermark" placeholder="optional"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="paper_texture"> Paper texture</label>
+      <label>Drawing hand
+        <select id="drawer">
+          <option value="hand">3D hand holding the pen</option>
+          <option value="pen">Pen only</option>
+          <option value="none">Nothing (lines draw themselves)</option>
+        </select>
+      </label>
+      <div class="row">
+        <label id="skinBox">Skin tone
+          <select id="skin">
+            <option value="light">Light</option>
+            <option value="medium">Medium</option>
+            <option value="tan">Tan</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        <label id="sleeveBox">Sleeve colour<input type="color" id="sleeve_color"></label>
+      </div>
+      <label>Add a photo of your own hand
+        <input type="file" id="handInput" accept=".png,.jpg,.jpeg,.webp">
+      </label>
+      <div class="muted">A PNG with a transparent background works best (a plain background also works).
+        One image may hold several hands; each one is added to the menu above.</div>
+      <div id="handEdit" class="hidden">
+        <div class="muted">The red dot marks the pen tip. Click on the picture to move it.</div>
+        <div class="hand-pick"><img id="handImg" alt="hand photo"><span id="tipDot"></span></div>
+        <button id="handDelete" class="ghost small">Delete this hand photo</button>
+      </div>
+      <label class="check"><input type="checkbox" id="show_original_at_end"> Fade to original at the end</label>
+      <label>Background music
+        <input type="file" id="audioInput" accept=".mp3,.wav,.m4a,.aac,.ogg">
+      </label>
+      <div id="audioName" class="muted"></div>
+    </section>
+  </aside>
+
+  <!-- centre: workspace -->
+  <section class="work">
+    <nav class="tabs">
+      <button data-tab="original" class="active">Original</button>
+      <button data-tab="drawing">Result</button>
+      <button data-tab="compare">Compare</button>
+      <button data-tab="preview">Animation</button>
+    </nav>
+    <div class="stage">
+      <div class="pane" id="tab-original"><img id="origImg" alt=""><p class="empty">Upload an image to start.</p></div>
+      <div class="pane hidden" id="tab-drawing"><img id="svgImg" alt=""><p class="empty">Analyse the image to see the finished drawing.</p></div>
+      <div class="pane hidden compare" id="tab-compare"><img id="cmpA" alt=""><img id="cmpB" alt=""></div>
+      <div class="pane hidden" id="tab-preview">
+        <video id="video" controls playsinline></video>
+        <p class="empty">Make a quick preview to watch the pen draw.</p>
+      </div>
+    </div>
+    <div class="speed">
+      Playback speed
+      <select id="rate"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option><option>4</option></select>
+    </div>
+  </section>
+
+  <!-- right: info + export -->
+  <aside class="right">
+    <section>
+      <h2>Info</h2>
+      <dl id="stats"><dt>Strokes</dt><dd>–</dd></dl>
+    </section>
+    <section>
+      <h2>Export</h2>
+      <button id="previewBtn" class="secondary" disabled>Quick preview (480p)</button>
+      <button id="renderBtn" disabled>Render final video</button>
+      <div id="jobBox" class="hidden">
+        <div class="bar"><div id="bar"></div></div>
+        <div class="row between"><span id="jobText"></span><button id="cancelBtn" class="ghost small">Cancel</button></div>
+      </div>
+      <a id="downloadBtn" class="button hidden" download>⬇ Download MP4</a>
+      <p id="msg" class="msg"></p>
+    </section>
+    <section>
+      <h2>Projects</h2>
+      <ul id="projects"></ul>
+    </section>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
